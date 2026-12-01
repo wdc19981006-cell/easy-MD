@@ -94,3 +94,11 @@ The session contains `Protein`, `Contact_Residues`, `Ligand`, and
 interaction objects appear as empty groups when applicable. The PSE opens
 directly; to rerender the fallback PML, set PyMOL's working directory to
 `visualization/` and run `@interaction_visualization.pml`.
+
+## PyMOL 与 2D 图
+
+新生成的 PSE 默认显示紫色蛋白、薄荷绿配体和深绿接触残基，使用白底和黑色无描边标签。四个对象名带任务后缀。蛋白默认不透明，使用 Setting → Transparency → Cartoon 调节丝带透明度，使用 Setting → Label → Size 调节字号，使用接触残基对象右侧 L → residues 添加标注。
+
+2D 图采用白底和彩色圆形残基节点，按 PLIP 类型配色，同时导出可编辑 SVG、矢量 PDF 和 PNG。导出需要本机 Chromium 系浏览器及 pypdf。配置 visualization.palette 可选 purple-green 或 ice-blue-amber，interaction.diagram_style 可选 reference-circles、ligplot-inspired 或 standard。
+
+PML 依据自身目录打开同目录 PSE。保存的 PSE 缺失时才从 PLIP master 和复合物生成。新会话校验会检查透明度、字体和字号的全局设置继承，以及原生标签菜单命令。历史会话继续按几何契约读取。

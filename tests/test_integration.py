@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -95,7 +96,7 @@ class PipelineIntegrationTests(unittest.TestCase):
                     "interaction_count": 0, "ligand_resname": "SPI",
                 }
 
-            def fake_pml(_master, _complex, pml, pse):
+            def fake_pml(_master, _complex, pml, pse, **_kwargs):
                 pml.write_text("quit\n", encoding="utf-8")
                 return {"rendered_interaction_count": 0, "pse": str(pse)}
 
@@ -111,6 +112,7 @@ class PipelineIntegrationTests(unittest.TestCase):
                 patch.object(pipeline, "analyze", side_effect=fake_analyze),
                 patch.object(pipeline, "generate_pml", side_effect=fake_pml),
                 patch.object(pipeline, "render_native", side_effect=fake_native),
+                patch.object(pipeline, "render_interaction_2d", return_value=[]),
                 patch.object(pipeline, "validate_visualization", return_value={"success": True, "rendered_segment_count": 0}),
             ):
                 result = pipeline.execute(SimpleNamespace(run_dir=str(run_dir), confirm=True))
@@ -140,6 +142,8 @@ class PyMOLRuntimeIntegrationTests(unittest.TestCase):
             )
             master = root / "master.json"
             report = {
+                "source": "PLIP",
+                "schema_version": 2,
                 "interaction_count": 1,
                 "ligand_site": {"resname": "SPI", "chain": "L", "residue_number": 1},
                 "interactions": [{
@@ -147,7 +151,7 @@ class PyMOLRuntimeIntegrationTests(unittest.TestCase):
                     "protein_chain": "A", "protein_residue_number": "10", "protein_residue_name": "FUC",
                     "protein_coordinate": [0.0, 0.0, 0.0],
                     "ligand_coordinate": [2.0, 0.0, 0.0],
-                    "ring_center": {}, "charge_center": {},
+                    "ring_center": {}, "charge_center": {}, "distance": 2.0,
                 }],
             }
             atomic_write_json(master, report)
@@ -155,13 +159,36 @@ class PyMOLRuntimeIntegrationTests(unittest.TestCase):
             generate_pml(master, complex_pdb, pml, pse)
             process = run_pymol(str(pymol_python), pml)
             checked = validate(master, pse, pml, str(pymol_python), min_pse_bytes=100, complex_pdb=complex_pdb)
+            self.assertTrue(checked["checks"]["native_menu_editability"], checked)
+            self.assertTrue(checked["checks"]["scene_palette_matches"])
+            # A readable PSE with intact coordinates can still block global GUI settings.
+            locked = root / "locked.pse"
+            protein = checked["object_roles"]["Protein"]
+            subprocess.run([str(pymol_python), "-c",
+                            "from pymol import cmd; import sys; cmd.load(sys.argv[1]); "
+                            "cmd.set('cartoon_transparency', 0, sys.argv[2]); cmd.save(sys.argv[3])",
+                            str(pse), protein, str(locked)], check=True)
+            lock_check = validate(master, locked, pml, str(pymol_python), complex_pdb=complex_pdb)
+            self.assertTrue(lock_check["checks"]["interactions_match_plip_geometry"])
+            self.assertFalse(lock_check["checks"]["native_menu_editability"])
             report["interactions"][0]["ligand_coordinate"] = [3.0, 0.0, 0.0]
             atomic_write_json(master, report)
             mismatched = validate(master, pse, pml, str(pymol_python), min_pse_bytes=100)
+            # A real ligand with no PLIP contacts still produces an editable session.
+            report.update(interactions=[], interaction_count=0)
+            atomic_write_json(master, report)
+            empty_pml, empty_pse = root / "empty.pml", root / "empty.pse"
+            generate_pml(master, complex_pdb, empty_pml, empty_pse)
+            run_pymol(str(pymol_python), empty_pml)
+            empty = validate(master, empty_pse, empty_pml, str(pymol_python), complex_pdb=complex_pdb)
+            self.assertTrue(empty["success"], empty)
         self.assertEqual(process.returncode, 0)
         self.assertTrue(checked["success"], checked)
         self.assertEqual(checked["contact_residues"], [["A", "10", "FUC"]])
         self.assertEqual(checked["rendered_segment_count"], 1)
+        self.assertEqual(checked["records"][0]["saved_segment_lengths_A"], [2.0])
+        self.assertTrue(checked["checks"]["ligand_pose_and_site_match"])
+        self.assertEqual(checked["id_binding"], "session")
         self.assertFalse(mismatched["checks"]["interactions_match_plip_geometry"])
 
 

@@ -112,3 +112,11 @@ Git Bash 中 Python 的执行路径可写成 `/c/.../python.exe`；传给 Window
 本指南前述 Vina/PLIP 安装和 prepare/execute 命令用于蛋白–小分子任务。蛋白–蛋白互作也可调用 `$easy-md`，由统一入口读取 [PPI 工作流](references/ppi-workflow.md) 并使用独立的 [easy-PPI 模块](easy_ppi/README.zh-CN.md)，先阅读其依赖、实验结构要求和科学验证边界，不要把 PPI 依赖装进原 Vina 环境。
 
 本工作站小分子结果位于 D:/Desktop/codex-result/easy_MD，蛋白互作结果位于 D:/Desktop/codex-result/easy_PPI。两者分别配置；在新机器上必须替换为本机绝对路径。正式结果、基准和调试记录的组织方式见 [结果保存说明](references/result-storage.md)。GitHub 不含运行结果、软件环境或本机迁移清单。
+
+## PyMOL 与 2D 图
+
+新生成的 PSE 默认显示紫色蛋白、薄荷绿配体和深绿接触残基，使用白底和黑色无描边标签。四个对象名带任务后缀。蛋白默认不透明，使用 Setting → Transparency → Cartoon 调节丝带透明度，使用 Setting → Label → Size 调节字号，使用接触残基对象右侧 L → residues 添加标注。
+
+2D 图采用白底和彩色圆形残基节点，按 PLIP 类型配色，同时导出可编辑 SVG、矢量 PDF 和 PNG。导出需要本机 Chromium 系浏览器及 pypdf。配置 visualization.palette 可选 purple-green 或 ice-blue-amber，interaction.diagram_style 可选 reference-circles、ligplot-inspired 或 standard。
+
+PML 依据自身目录打开同目录 PSE。保存的 PSE 缺失时才从 PLIP master 和复合物生成。新会话校验会检查透明度、字体和字号的全局设置继承，以及原生标签菜单命令。历史会话继续按几何契约读取。

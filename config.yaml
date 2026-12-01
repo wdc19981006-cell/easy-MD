@@ -199,7 +199,11 @@ redocking:
   rmsd_borderline: 3.0
   seed: 42
 
+visualization:
+  palette: purple-green
+
 interaction:
+  diagram_style: reference-circles
   lig_chain: "L"
   plip_timeout: 120
   pymol_timeout: 120
