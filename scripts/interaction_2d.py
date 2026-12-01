@@ -1,951 +1,589 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
-"""2D Protein-Ligand Interaction Diagram Generator.
+"""Render the PLIP master using RDKit and a single editable SVG layout."""
+from __future__ import annotations
 
-Reads PLIP interaction_summary.json + ligand SDF and produces
-publication-quality 2D interaction diagrams.
-
-IMPORTANT: All interaction data comes from PLIP via interaction_summary.json.
-This script does NOT re-compute interactions, does NOT call LigPlot+,
-and does NOT run any independent force-field analysis.
-
-Output: interaction_2D.png, interaction_2D.svg, interaction_2D.emf
-
-Usage:
-    python interaction_2d.py \
-        --json interaction_analysis/interaction_summary.json \
-        --sdf ligand.sdf \
-        --complex interaction_analysis/complex_for_plip.pdb \
-        --output-dir interaction_analysis \
-        --ligand-name "Aspirin" --ligand-resname "ASP" \
-        --protein-name "PTGS2"
-"""
-
-import os, sys, json, argparse, math, io, struct, re
+import argparse
+import copy
+import json
+import math
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 from collections import defaultdict
+from pathlib import Path
 
-from rdkit import Chem
-from rdkit.Chem import Draw, AllChem
-from rdkit.Chem.Draw import rdMolDraw2D
+from analysis.interaction_report import DISPLAY
+from common import atomic_write_json
+from visualization.provenance import contact_record, digest, read_source
 
-from PIL import Image, ImageDraw, ImageFont
-
-# ---------------------------------------------------------------------------
-# Color & style constants
-# ---------------------------------------------------------------------------
-COLORS = {
-    "hbond":       (34,  139, 34),
-    "hydrophobic": (220, 20,  60),
-    "pistacking":  (65,  105, 225),
-    "saltbridge":  (255, 140, 0),
-    "pication":    (147, 112, 219),
-    "halogen":     (0,   206, 209),
-    "residue_bg":  (248, 248, 248),
-    "residue_text": (30, 30, 30),
-    "legend_text":  (60, 60, 60),
-    "bg":           (255, 255, 255),
+SVG = "http://www.w3.org/2000/svg"
+ET.register_namespace("", SVG)
+COLORS = dict(zip(DISPLAY, ("#1765a3", "#71603e", "#bd3b35", "#7043a7",
+                           "#a2670c", "#127c7d", "#4676a3", "#5c6476")))
+FORMATS = ("svg", "pdf", "png")
+DEFAULT_STYLE = "reference-circles"
+STYLES = (DEFAULT_STYLE, "ligplot-inspired", "standard")
+# Stroke and fill from the residue-circle template. Keep each PLIP type distinct.
+CIRCLES = {
+    "hydrogen_bond": ("#42BC55", "#D3EEC5"), "hydrophobic": ("#B3D98D", "#E4EED6"),
+    "salt_bridge": ("#F0B64F", "#F9E7BE"), "pi_stacking": ("#CD87C4", "#EFDCF0"),
+    "pi_cation": ("#E5B75C", "#F8E9C7"), "halogen_bond": ("#83C8C9", "#D9EEEE"),
+    "water_bridge": ("#86BCD9", "#DCEBF4"), "metal_coordination": ("#AF91D0", "#E8DFF1"),
 }
 
-CANVAS_W = 2800
-CANVAS_H = 2400
-LIGAND_BOX_W = 1000
-LIGAND_BOX_H = 1000
-LIGAND_CENTER = (CANVAS_W // 2, 1050)
-DPI = 300
 
-RESIDUE_FONT_SIZE = 28
-LEGEND_FONT_SIZE = 24
-TITLE_FONT_SIZE = 36
-SUBTITLE_FONT_SIZE = 22
-
-LABEL_RADIUS_MIN = 480
-LABEL_RADIUS_MAX = 750
+def _svg(parent, tag, text=None, **attributes):
+    element = ET.SubElement(parent, f"{{{SVG}}}{tag}", {key.replace("_", "-"): str(value)
+                                                     for key, value in attributes.items()})
+    element.text = text
+    return element
 
 
-# ---------------------------------------------------------------------------
-# Font loading
-# ---------------------------------------------------------------------------
-
-def _get_font(size, bold=False):
-    """Load a TrueType font, falling back to default."""
-    candidates = []
-    if bold:
-        candidates = [
-            "C:/Windows/Fonts/arialbd.ttf",
-            "C:/Windows/Fonts/calibrib.ttf",
-            "C:/Windows/Fonts/segoeuib.ttf",
-        ]
-    candidates += [
-        "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/calibri.ttf",
-        "C:/Windows/Fonts/segoeui.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
-    for fp in candidates:
-        if os.path.exists(fp):
-            try:
-                return ImageFont.truetype(fp, size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
+def _atoms(lines):
+    for line in lines:
+        if line.startswith(("ATOM  ", "HETATM")):
+            yield int(line[6:11]), line, tuple(float(line[i:i + 8]) for i in (30, 38, 46))
 
 
-# ---------------------------------------------------------------------------
-# Step 1: Build atom index mapping from complex PDB
-# ---------------------------------------------------------------------------
+def build_atom_map(complex_path, pose_path, site, sdf_path):
+    """Use PDB identity/coordinates and pose connectivity, then apply SDF bond orders."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
 
-def build_atom_map(complex_pdb, lig_resname, lig_chain):
-    """Map PDB atom serial numbers -> 0-based ligand atom indices.
+    complex_atoms = {i: (line, point) for i, line, point in _atoms(
+        complex_path.read_text(encoding="utf-8").splitlines())
+        if (line[17:20].strip(), line[21:22].strip(), line[22:27].strip()) ==
+        (site["resname"], site["chain"], str(site["residue_number"]))}
+    pose_lines = pose_path.read_text(encoding="utf-8").splitlines()
+    pose_to_site = {}
+    for serial, line, point in _atoms(pose_lines):
+        matches = [i for i, (other, xyz) in complex_atoms.items()
+                   if line[76:78].strip().upper() == other[76:78].strip().upper()
+                   and math.dist(point, xyz) <= .002]
+        if len(matches) != 1:
+            raise ValueError(f"Cannot bind pose atom {serial} uniquely to the PLIP ligand site")
+        pose_to_site[serial] = matches[0]
+    if not complex_atoms or set(pose_to_site.values()) != set(complex_atoms) or len(pose_to_site) != len(complex_atoms):
+        raise ValueError("Pose/PLIP ligand atom inventories differ")
+    connectivity = []
+    for line in pose_lines:
+        if line.startswith("CONECT"):
+            serials = [int(line[i:i + 5]) for i in range(6, len(line), 5) if line[i:i + 5].strip()]
+            if len(serials) > 1 and all(i in pose_to_site for i in serials):
+                connectivity.append("CONECT" + "".join(f"{pose_to_site[i]:5d}" for i in serials))
+    block = "\n".join([line for line, _ in complex_atoms.values()] + connectivity + ["END", ""])
+    pose = Chem.MolFromPDBBlock(block, sanitize=False, removeHs=False, proximityBonding=not connectivity)
+    if pose is None or pose.GetNumAtoms() != len(complex_atoms):
+        raise ValueError("RDKit did not load the exact PLIP ligand atom inventory")
+    heavy = Chem.RemoveHs(pose, sanitize=False)
+    # Some Windows RDKit builds cannot open a non-ASCII filename through the C++ API.
+    with sdf_path.open("rb") as stream:
+        template = next(Chem.ForwardSDMolSupplier(stream, removeHs=True), None)
+    if template is None or heavy.GetNumAtoms() != template.GetNumAtoms() or heavy.GetNumBonds() != template.GetNumBonds():
+        raise ValueError("Pose and SDF template have different heavy-atom topology")
+    molecule = AllChem.AssignBondOrdersFromTemplate(template, heavy)
+    # Preserve stereochemical meaning from the docked 3D geometry.
+    Chem.AssignStereochemistryFrom3D(molecule)
+    mapping = {a.GetPDBResidueInfo().GetSerialNumber(): a.GetIdx() for a in molecule.GetAtoms()}
+    return molecule, mapping, complex_atoms
 
-    Parses complex_for_plip.pdb to find all ligand HETATM records.
-    Returns: {pdb_serial_num: ligand_atom_index}, num_ligand_atoms
-    """
-    serial_to_idx = {}
-    lig_count = 0
-    with open(complex_pdb, "r") as f:
-        for line in f:
-            if not (line.startswith("HETATM") or line.startswith("ATOM")):
-                continue
-            if len(line) < 22:
-                continue
-            try:
-                serial = int(line[6:11].strip())
-            except ValueError:
-                continue
-            resname = line[17:20].strip()
-            chain = line[21:22].strip()
-            if resname == lig_resname and chain == lig_chain:
-                serial_to_idx[serial] = lig_count
-                lig_count += 1
-    print(f"  Atom map: {lig_count} ligand atoms indexed from complex PDB")
-    return serial_to_idx, lig_count
 
+def draw_ligand(molecule, width, height, *, circles=False):
+    from rdkit.Chem import rdDepictor
+    from rdkit.Chem.Draw import rdMolDraw2D
 
-# ---------------------------------------------------------------------------
-# Step 2: Draw ligand with RDKit -> PIL Image
-# ---------------------------------------------------------------------------
-
-def draw_ligand_image(mol, size=LIGAND_BOX_W):
-    """Render ligand as a transparent-background PIL Image."""
-    mol = Chem.Mol(mol)
-    AllChem.Compute2DCoords(mol)
-
-    drawer = rdMolDraw2D.MolDraw2DCairo(size, size)
-    opts = drawer.drawOptions()
-    opts.clearBackground = True
-    opts.bondLineWidth = 3
-    opts.addStereoAnnotation = True
-    opts.baseFontSize = 0.8
-    opts.atomLabelDeuteriumTritium = True
-    drawer.DrawMolecule(mol)
+    rdDepictor.Compute2DCoords(molecule)
+    drawer = rdMolDraw2D.MolDraw2DSVG(width, height, -1, -1, True)
+    options = drawer.drawOptions()
+    options.clearBackground = False
+    options.bondLineWidth = 1.25 if molecule.GetNumAtoms() > 120 else 2
+    options.addStereoAnnotation = True
+    options.padding = .08
+    if circles:
+        options.padding = .14
+        options.updateAtomPalette({6: (.39,.41,.43), 8: (.84,.23,.24), 7: (.26,.34,.72),
+                                   16: (.73,.57,.19), 15: (.80,.45,.16)})
+    drawer.DrawMolecule(molecule)
+    positions = [(pt.x, pt.y) for pt in (drawer.GetDrawCoords(i) for i in range(molecule.GetNumAtoms()))]
     drawer.FinishDrawing()
-
-    png_bytes = drawer.GetDrawingText()
-    img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
-    return img, mol
+    drawing = ET.fromstring(drawer.GetDrawingText())
+    return drawing, positions
 
 
-def get_atom_2d_positions(mol):
-    """Return dict: atom_idx -> (x, y) in RDKit normalized coordinates."""
-    conf = mol.GetConformer()
-    positions = {}
-    for i in range(mol.GetNumAtoms()):
-        p = conf.GetAtomPosition(i)
-        positions[i] = (p.x, p.y)
-    return positions
+def _coordinate_matches(row, mapping, atoms):
+    xyz = row.get("ligand_coordinate")
+    if xyz is None or len(xyz) != 3:
+        return []
+    return [i for i in mapping if math.dist(atoms[i][1], xyz) <= .025]
 
 
-# ---------------------------------------------------------------------------
-# Step 3: Residue label placement
-# ---------------------------------------------------------------------------
+def verified_serial_offset(rows, mapping, atoms):
+    """Detect a legacy serial shift only with corroborating exact atom coordinates."""
+    offsets = []
+    for row in rows:
+        serials = row.get("ligand_atom_serials") or []
+        if len(serials) == 1 and not any((row.get(key) or {}).get("ligand")
+                                         for key in ("ring_center", "charge_center")):
+            matches = _coordinate_matches(row, mapping, atoms)
+            if len(matches) == 1:
+                offsets.append(matches[0] - serials[0])
+    return offsets[0] if len(offsets) >= 2 and len(set(offsets)) == 1 else 0
 
-def place_residue_labels(interactions, atom_map, ligand_mol,
-                         ligand_img_w, ligand_img_h,
-                         lig_center_x, lig_center_y):
-    """Compute label positions and interaction line endpoints.
 
-    Returns list of dicts with keys: residue, interaction, interaction_kind,
-    anchor_x, anchor_y, label_x, label_y, distance, detail
-    """
-    atom_pos = get_atom_2d_positions(ligand_mol)
+def mapped_anchor(row, mapping, atoms, serial_offset=0):
+    """Return the atom or projected PLIP group members; reject ambiguous anchors."""
+    ring = (row.get("ring_center") or {}).get("ligand")
+    charge = (row.get("charge_center") or {}).get("ligand")
+    center = ring or charge
+    serials = row.get("ligand_atom_serials") or []
+    if center:
+        for offset in dict.fromkeys((0, serial_offset)):
+            members = [i + offset for i in serials]
+            if not members or len(set(members)) != len(members) or not all(i in mapping for i in members):
+                continue
+            xyz = [atoms[i][1] for i in members]
+            mean = tuple(sum(axis) / len(xyz) for axis in zip(*xyz))
+            if math.dist(mean, center) <= .06:
+                return tuple(mapping[i] for i in members), "ring_center" if ring else "charge_center", members
+        raise ValueError("PLIP center does not agree with any verified member mapping")
+    matches = _coordinate_matches(row, mapping, atoms)
+    if len(matches) != 1:
+        raise ValueError("PLIP endpoint does not resolve to one drawn ligand atom by coordinate")
+    return (mapping[matches[0]],), "ligand_atom", matches
 
-    # Normalize RDKit coords to [0,1]
-    xs = [p[0] for p in atom_pos.values()]
-    ys = [p[1] for p in atom_pos.values()]
-    xmin, xmax = min(xs), max(xs)
-    ymin, ymax = min(ys), max(ys)
-    xspan = (xmax - xmin) or 1.0
-    yspan = (ymax - ymin) or 1.0
 
-    def norm_pos(idx):
-        x, y = atom_pos.get(idx, (0.5, 0.5))
-        return ((x - xmin) / xspan, (y - ymin) / yspan)
+def _point(start, end, t):
+    return tuple(a + (b - a) * t for a, b in zip(start, end))
 
-    def to_canvas(nx, ny):
-        px = lig_center_x - ligand_img_w // 2 + nx * ligand_img_w
-        py = lig_center_y - ligand_img_h // 2 + (1.0 - ny) * ligand_img_h
-        return px, py
 
-    labels = []
+def _intersect(a, b, c, d):
+    """Position along a->b of a proper segment crossing, if any."""
+    rx, ry = b[0] - a[0], b[1] - a[1]
+    sx, sy = d[0] - c[0], d[1] - c[1]
+    cross = rx * sy - ry * sx
+    if abs(cross) < 1e-8:
+        return None
+    dx, dy = c[0] - a[0], c[1] - a[1]
+    t, u = (dx * sy - dy * sx) / cross, (dx * ry - dy * rx) / cross
+    return t if 0 < t < 1 and 0 <= u <= 1 else None
 
-    # --- Hydrogen bonds ---
-    hbonds = interactions.get("hydrogen_bonds", {}).get("details", [])
-    for hb in hbonds:
-        residue = hb["residue"]
-        lig_atom_idx = None
-        ligand_serials = hb.get("ligand_atom_serials", [])
-        don = hb.get("atom_donor") or (ligand_serials[0] if ligand_serials else None)
-        acc = hb.get("atom_acceptor")
-        if don is not None and don in atom_map:
-            lig_atom_idx = atom_map[don]
-        elif acc is not None and acc in atom_map:
-            lig_atom_idx = atom_map[acc]
 
-        if lig_atom_idx is not None and lig_atom_idx in atom_pos:
-            nx, ny = norm_pos(lig_atom_idx)
+def _distance_to_segment(point, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if not (dx or dy):
+        return math.dist(point, a)
+    t = ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / (dx * dx + dy * dy)
+    return math.dist(point, _point(a, b, min(1, max(0, t))))
+
+
+def _hits_card(a, b, center):
+    x, y = center
+    corners = [(x - 54, y - 17), (x + 54, y - 17), (x + 54, y + 17), (x - 54, y + 17)]
+    return any(_intersect(a, b, c, d) is not None for c, d in zip(corners, corners[1:] + corners[:1]))
+
+
+def place_residue_labels(groups, points, bonds, width, height):
+    """Pack cards on a perimeter grid and choose routes that avoid the ligand."""
+    slots = [(x, y) for x in (76, width - 76) for y in range(128, height - 110, 43)]
+    slots += [(x, y) for x in range(190, width - 140, 117) for y in (105, height - 99)]
+    placed = []
+    for key, entries in groups.items():
+        options = []
+        for row, indices, kind in entries:
+            anchor = tuple(sum(axis) / len(indices) for axis in zip(*(points[i] for i in indices)))
+            for center in slots:
+                dx, dy = center[0] - anchor[0], center[1] - anchor[1]
+                boundary = min(54 / max(abs(dx), 1e-6), 17 / max(abs(dy), 1e-6))
+                endpoint = _point(anchor, center, 1 - boundary)
+                if any((abs(center[0] - card[0]) < 112 and abs(center[1] - card[1]) < 38)
+                       or _hits_card(anchor, endpoint, card) or _hits_card(a, b, center)
+                       for _, card, a, b in placed):
+                    continue
+                length = math.dist(anchor, endpoint)
+                # Start the route outside the atom glyph. A small dot keeps group center identity.
+                a = _point(anchor, endpoint, (9 if kind == "ligand_atom" else 3) / length)
+                if any(_distance_to_segment(p, a, endpoint) < 11 for i, p in enumerate(points) if i not in indices):
+                    continue
+                crossings = [t for i, j in bonds if (t := _intersect(a, endpoint, points[i], points[j])) is not None]
+                if crossings and kind == "ligand_atom":
+                    continue
+                route_cost = sum(_intersect(a, endpoint, old_a, old_b) is not None for _, _, old_a, old_b in placed)
+                options.append((length + 100 * route_cost + 500 * len(crossings),
+                                row["interaction_id"], center, anchor, a, endpoint, crossings, kind))
+        if not options:
+            continue
+        _, key_id, center, anchor, start, end, crossings, kind = min(options)
+        slots.remove(center)
+        placed.append(((key, key_id, anchor, crossings, kind), center, start, end))
+    return placed
+
+
+def _residue(row):
+    name = row.get("protein_residue_name") or "SITE"
+    number = row.get("protein_residue_number") or ""
+    chain = row.get("protein_chain") or ""
+    return f"{name}{number} ({chain})" if chain else f"{name}{number}"
+
+
+def place_residue_circles(groups, points, bonds, width, height):
+    """Place nodes around the ligand and prefer short leaders with few crossings."""
+    n = max(24, len(groups))
+    slots = [(width / 2 + (width / 2 - 110) * math.cos(2 * math.pi * i / n),
+              height / 2 - 5 + (height / 2 - 125) * math.sin(2 * math.pi * i / n))
+             for i in range(n)]
+    placed = []
+    for key, entries in groups.items():
+        options = []
+        for row, indices, kind in entries:
+            anchor = tuple(sum(axis) / len(indices) for axis in zip(*(points[i] for i in indices)))
+            for center in slots:
+                length = math.dist(anchor, center)
+                start = _point(anchor, center, 10 / length)
+                end = _point(center, anchor, 34 / length)
+                crossings = [t for a, b in bonds
+                             if (t := _intersect(start, end, points[a], points[b])) is not None]
+                close = sum(_distance_to_segment(p, start, end) < 10 for i, p in enumerate(points)
+                            if i not in indices)
+                overlaps = sum(_intersect(start, end, a, b) is not None for _, _, a, b in placed)
+                score = length + 700 * len(crossings) + 350 * close + 180 * overlaps
+                options.append((score, row["interaction_id"], center, start, end, anchor, crossings, kind))
+        _, ident, center, start, end, anchor, crossings, kind = min(options)
+        slots.remove(center)
+        placed.append(((key, ident, anchor, crossings, kind), center, start, end))
+    return placed
+
+
+def _line(parent, a, b, color):
+    return _svg(parent, "line", x1=round(a[0], 2), y1=round(a[1], 2), x2=round(b[0], 2),
+                y2=round(b[1], 2), stroke=color, stroke_width=1.9, stroke_dasharray="5 3",
+                stroke_linecap="round")
+
+
+def _spoked_arc(parent, center, toward, color):
+    angle = math.atan2(toward[1] - center[1], toward[0] - center[0])
+
+    def polar(radius, offset):
+        direction = angle + math.radians(offset)
+        return tuple(round(v, 2) for v in (center[0] + radius * math.cos(direction),
+                                           center[1] + radius * math.sin(direction)))
+
+    a, b = polar(11, -60), polar(11, 60)
+    _svg(parent, "path", d=f"M {a[0]} {a[1]} A 11 11 0 0 1 {b[0]} {b[1]}",
+         fill="none", stroke=color, stroke_width=1.65)
+    for offset in (-60, -30, 0, 30, 60):
+        start, end = polar(11, offset), polar(17, offset)
+        _svg(parent, "line", x1=start[0], y1=start[1], x2=end[0], y2=end[1], stroke=color, stroke_width=1.45)
+
+
+def layout_svg(master, molecule, mapping, atoms, style=DEFAULT_STYLE):
+    schematic = style == "ligplot-inspired"
+    circles = style == "reference-circles"
+    colors = {**COLORS, "hydrogen_bond": "#198047", "hydrophobic": "#ae443a"} if schematic else COLORS
+    if circles:
+        colors = {kind: pair[0] for kind, pair in CIRCLES.items()}
+    groups = defaultdict(list)
+    records = {}
+    serial_offset = verified_serial_offset(master["interactions"], mapping, atoms)
+    for row in master["interactions"]:
+        key = row["interaction_id"]
+        records[key] = {**contact_record(row), "status": "hidden"}
+        try:
+            indices, kind, serials = mapped_anchor(row, mapping, atoms, serial_offset)
+        except ValueError as error:
+            records[key]["reason"] = str(error)
         else:
-            angle = (hash(residue) % 360) * math.pi / 180.0
-            nx, ny = 0.5 + 0.35 * math.cos(angle), 0.5 + 0.35 * math.sin(angle)
+            records[key].update(anchor_type=kind, ligand_atom_indices=list(indices),
+                                mapped_ligand_atom_serials=serials, plip_ligand_atom_serials=row.get("ligand_atom_serials") or [],
+                                reason="No clear route from the mapped ligand endpoint")
+            groups[(_residue(row), row["interaction_type"])].append((row, indices, kind))
+    width, height = 1050, max(650, 43 * (len(groups) // 2 + 1) + 255)
+    lig_w, lig_h = (640 if molecule.GetNumAtoms() > 120 else 530), min(440, height - 240)
+    if circles:
+        # Increase the perimeter for dense interfaces so adjacent nodes stay apart.
+        height = max(850, 250 + 2 * math.ceil(12 * len(groups)))
+        width = height + 250
+        lig_w, lig_h = 600, 440
+    lig_x, lig_y = (width - lig_w) / 2, (height - lig_h) / 2
+    ligand, coords = draw_ligand(molecule, lig_w, lig_h, circles=circles)
+    points = [(x + lig_x, y + lig_y) for x, y in coords]
+    bonds = [(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) for bond in molecule.GetBonds()]
+    place = place_residue_circles if circles else place_residue_labels
+    placements = place(groups, points, bonds, width, height)
+    routed_groups = {item[0][0] for item in placements}
+    details = [key for key in groups if key not in routed_groups]
+    overview_height = height
+    if details:
+        height += 90 + math.ceil(len(details) / 5) * 138
+    svg = ET.Element(f"{{{SVG}}}svg", width=str(width), height=str(height), viewBox=f"0 0 {width} {height}",
+                     role="img")
+    _svg(svg, "title", f"{master.get('protein', 'Protein')} / {master.get('ligand', 'Ligand')} PLIP interactions")
+    _svg(svg, "rect", width=width, height=height, fill="white")
+    font = "Arial, Liberation Sans, sans-serif"
+    _svg(svg, "text", "Binding interaction schematic" if schematic else "Protein-ligand contacts",
+         x=32, y=40, font_family=font, font_size=27,
+         font_weight=700, fill="#172338")
+    subtitle = f"{master.get('protein', 'Protein')}  /  {master.get('ligand', 'Ligand')}"
+    if len(subtitle) > 95:
+        subtitle = subtitle[:92] + "..."
+    _svg(svg, "text", subtitle + f"  |  {master['interaction_count']} PLIP records", x=32, y=67,
+         font_family=font, font_size=15, fill="#475569")
+    lines = _svg(svg, "g", id="contact-lines")
+    cards = _svg(svg, "g", id="residue-circles" if circles else "residue-labels", font_family=font)
+    expected_labels = []
 
-        ax, ay = to_canvas(nx, ny)
-        angle = math.atan2(ay - lig_center_y, ax - lig_center_x)
-        dist = math.hypot(ax - lig_center_x, ay - lig_center_y)
-        label_dist = max(dist * 1.35, LABEL_RADIUS_MIN)
-        label_dist = min(label_dist, LABEL_RADIUS_MAX)
-        lx = lig_center_x + label_dist * math.cos(angle)
-        ly = lig_center_y + label_dist * math.sin(angle)
+    def mark_group(group, key, anchor, representation):
+        members = [row["interaction_id"] for row, _, _ in groups[group]]
+        records[key].update(status="displayed", reason=None, anchor_svg=list(anchor), group_size=len(members),
+                            representation=representation)
+        for member in members:
+            if member != key:
+                records[member].update(status="summarized", reason="Same residue and PLIP type",
+                                       representative_id=key)
+        return members
 
-        hb_distance = float(hb.get("distance_hb", hb.get("distance", 0.0)))
-        labels.append({
-            "residue": residue,
-            "interaction": "H-bond",
-            "interaction_kind": "hbond",
-            "anchor_x": ax, "anchor_y": ay,
-            "label_x": lx, "label_y": ly,
-            "distance": f"{hb_distance:.1f} A",
-            "detail": f"{hb_distance:.1f} A, {float(hb.get('angle') or 0):.0f}\u00b0",
-        })
+    for group, center, start, end in placements:
+        (label, interaction_type), key, anchor, crossings, kind = group
+        color = colors[interaction_type]
+        hydrophobic = schematic and interaction_type == "hydrophobic"
+        hbond = schematic and interaction_type == "hydrogen_bond"
+        members = mark_group((label, interaction_type), key, anchor, "residue_circle_leader" if circles else "leader")
+        line_group = _svg(lines, "g", id=key, data_interaction_ids=" ".join(members),
+                          data_interaction_type=interaction_type)
+        # A projected ring center may sit inside a ring. Leave real gaps wherever
+        # its leader crosses a bond so the chemical bonds remain unambiguous.
+        length = math.dist(start, end)
+        intervals = [0.0]
+        gap = 6 / length
+        for t in sorted(crossings):
+            if t - gap > intervals[-1]:
+                intervals.extend((t - gap, min(1.0, t + gap)))
+            elif len(intervals) > 1:
+                intervals[-1] = max(intervals[-1], min(1.0, t + gap))
+        intervals.append(1.0 - min(17 / length, .25) if hydrophobic else 1.0)
+        for lower, upper in zip(intervals[::2], intervals[1::2]):
+            if upper > lower:
+                line = _line(line_group, _point(start, end, lower), _point(start, end, upper), color)
+                if hydrophobic:
+                    line.set("opacity", "0.48")
+                    line.set("stroke-width", "1")
+                    line.set("stroke-dasharray", "1 4")
+        if hydrophobic:
+            _spoked_arc(line_group, end, start, color)
+        if hbond and records[key]["distance"] is not None:
+            px, py = _point(start, end, .52)
+            label_distance = f"{records[key]['distance']:.2f} Å"
+            _svg(line_group, "text", label_distance, x=px, y=py, text_anchor="middle",
+                 font_family=font, font_size=12, font_weight=600, fill=color,
+                 stroke="white", stroke_width=4, paint_order="stroke")
+            expected_labels.append(label_distance)
+        if kind != "ligand_atom":
+            _svg(line_group, "circle", cx=round(anchor[0], 2), cy=round(anchor[1], 2), r=2.7, fill=color)
+        x, y = center
+        if circles:
+            _svg(cards, "circle", cx=x, cy=y, r=32, fill=CIRCLES[interaction_type][1], stroke=color)
+            row = records[key]
+            name = row["protein_residue_name"] or "SITE"
+            location = ":".join(str(v) for v in (row["protein_chain"], row["protein_residue_number"])
+                                if v is not None and v != "")
+            for text, dy in ((name, -3), (location, 12)):
+                _svg(cards, "text", text, x=x, y=y+dy, font_size=12, text_anchor="middle", fill="#47534A")
+                expected_labels.append(text)
+            if len(members) > 1:
+                _svg(cards, "text", f"×{len(members)}", x=x+26, y=y-27, font_size=10, fill="#47534A")
+            continue
+        if not schematic:
+            _svg(cards, "rect", x=x - 54, y=y - 17, width=108, height=34, rx=6, fill="#f8fafc", stroke=color)
+        _svg(cards, "text", label, x=x, y=y + (4 if len(members) == 1 else 0), font_size=13,
+             text_anchor="middle", fill="#172338", font_weight=700)
+        expected_labels.append(label)
+        if len(members) > 1:
+            _svg(cards, "text", f"{len(members)} contacts", x=x, y=y + 12, font_size=10,
+                 text_anchor="middle", fill=color)
+    if details:
+        _svg(svg, "text", "Mapped contacts within the ligand projection", x=32, y=overview_height - 45,
+             font_family=font, font_size=20, font_weight=700, fill="#172338")
+        _svg(svg, "text", "Each inset centers on its measured PLIP atom or group. Colored markers identify the anchors.",
+             x=32, y=overview_height - 23, font_family=font, font_size=13, fill="#475569")
+        for i, (label, interaction_type) in enumerate(details):
+            row, indices, kind = groups[(label, interaction_type)][0]
+            x, y = 32 + i % 5 * 200, overview_height + i // 5 * 138
+            p, q = (sum(axis) / len(indices) for axis in zip(*(coords[j] for j in indices)))
+            color = colors[interaction_type]
+            members = mark_group((label, interaction_type), row["interaction_id"], (p + lig_x, q + lig_y), "anchor_inset")
+            card = _svg(svg, "g", id=row["interaction_id"], data_interaction_ids=" ".join(members),
+                        data_interaction_type=interaction_type, font_family=font)
+            _svg(card, "rect", x=x, y=y, width=186, height=129, rx=5, fill="#f8fafc", stroke="#d4dce8")
+            inset = _svg(card, "svg", x=x + 5, y=y + 6, width=176, height=82, overflow="hidden")
+            inset.set("viewBox", f"{p - 52} {q - 24.2} 104 48.4")
+            inset.extend(copy.deepcopy(list(ligand)))
+            _svg(inset, "circle", cx=p, cy=q, r=3.7, fill=color, stroke="white", stroke_width=1.4)
+            _svg(card, "text", label, x=x + 9, y=y + 102, font_size=13, font_weight=700, fill="#172338")
+            qualifier = f" ({len(members)})" if len(members) > 1 else ""
+            detail = DISPLAY[interaction_type] + qualifier
+            if schematic and interaction_type == "hydrogen_bond" and row.get("distance") is not None:
+                detail += f" · {row['distance']:.2f} Å"
+                expected_labels.append(detail)
+            _svg(card, "text", detail, x=x + 9, y=y + 120, font_size=11, fill=color)
+            expected_labels.append(label)
 
-    # --- Salt bridges ---
-    saltbridges = interactions.get("salt_bridges", {}).get("details", [])
-    for sb in saltbridges:
-        residue = sb["residue"]
-        angle = (hash(residue + "sb") % 360) * math.pi / 180.0
-        nx, ny = 0.5 + 0.38 * math.cos(angle), 0.5 + 0.38 * math.sin(angle)
-        ax, ay = to_canvas(nx, ny)
-        dist = math.hypot(ax - lig_center_x, ay - lig_center_y)
-        label_dist = max(dist * 1.4, LABEL_RADIUS_MIN)
-        label_dist = min(label_dist, LABEL_RADIUS_MAX)
-        lx = lig_center_x + label_dist * math.cos(angle)
-        ly = lig_center_y + label_dist * math.sin(angle)
-        labels.append({
-            "residue": residue,
-            "interaction": "Salt bridge",
-            "interaction_kind": "saltbridge",
-            "anchor_x": ax, "anchor_y": ay,
-            "label_x": lx, "label_y": ly,
-            "distance": f"{sb['distance']:.1f} A",
-            "detail": f"{sb['distance']:.1f} A",
-        })
-
-    # --- Pi-stacking ---
-    pistacking = interactions.get("pi_stacking", {}).get("details", [])
-    for ps in pistacking:
-        residue = ps["residue"]
-        angle = (hash(residue + "pi") % 360) * math.pi / 180.0
-        nx, ny = 0.5 + 0.36 * math.cos(angle), 0.5 + 0.36 * math.sin(angle)
-        ax, ay = to_canvas(nx, ny)
-        dist = math.hypot(ax - lig_center_x, ay - lig_center_y)
-        label_dist = max(dist * 1.38, LABEL_RADIUS_MIN)
-        label_dist = min(label_dist, LABEL_RADIUS_MAX)
-        lx = lig_center_x + label_dist * math.cos(angle)
-        ly = lig_center_y + label_dist * math.sin(angle)
-        labels.append({
-            "residue": residue,
-            "interaction": "Pi-stacking",
-            "interaction_kind": "pistacking",
-            "anchor_x": ax, "anchor_y": ay,
-            "label_x": lx, "label_y": ly,
-            "distance": f"{ps['distance']:.1f} A",
-            "detail": f"{ps['distance']:.1f} A, {ps.get('type', '')}",
-        })
-
-    # --- Pi-cation ---
-    pication = interactions.get("pi_cation", {}).get("details", [])
-    for pc in pication:
-        residue = pc["residue"]
-        angle = (hash(residue + "pc") % 360) * math.pi / 180.0
-        nx, ny = 0.5 + 0.37 * math.cos(angle), 0.5 + 0.37 * math.sin(angle)
-        ax, ay = to_canvas(nx, ny)
-        dist = math.hypot(ax - lig_center_x, ay - lig_center_y)
-        label_dist = max(dist * 1.36, LABEL_RADIUS_MIN)
-        label_dist = min(label_dist, LABEL_RADIUS_MAX)
-        lx = lig_center_x + label_dist * math.cos(angle)
-        ly = lig_center_y + label_dist * math.sin(angle)
-        labels.append({
-            "residue": residue,
-            "interaction": "Pi-cation",
-            "interaction_kind": "pication",
-            "anchor_x": ax, "anchor_y": ay,
-            "label_x": lx, "label_y": ly,
-            "distance": f"{pc['distance']:.1f} A",
-            "detail": f"{pc['distance']:.1f} A",
-        })
-
-    # --- Hydrophobic contacts (grouped by residue) ---
-    hydrophobic = interactions.get("hydrophobic_contacts", {}).get("details", [])
-    if hydrophobic:
-        hp_by_res = defaultdict(list)
-        for hc in hydrophobic:
-            hp_by_res[hc["residue"]].append(hc.get("distance", 0))
-
-        n_hp = len(hp_by_res)
-        for i, (residue, dists) in enumerate(sorted(hp_by_res.items())):
-            avg_dist = sum(dists) / len(dists) if dists else 0
-            angle = (360.0 * i / n_hp + 180.0 / n_hp) * math.pi / 180.0
-            nx, ny = 0.5 + 0.4 * math.cos(angle), 0.5 + 0.4 * math.sin(angle)
-            ax, ay = to_canvas(nx, ny)
-            dist = math.hypot(ax - lig_center_x, ay - lig_center_y)
-            label_dist = max(dist * 1.42, LABEL_RADIUS_MIN + 40)
-            label_dist = min(label_dist, LABEL_RADIUS_MAX)
-            lx = lig_center_x + label_dist * math.cos(angle)
-            ly = lig_center_y + label_dist * math.sin(angle)
-            labels.append({
-                "residue": residue,
-                "interaction": "Hydrophobic",
-                "interaction_kind": "hydrophobic",
-                "anchor_x": ax, "anchor_y": ay,
-                "label_x": lx, "label_y": ly,
-                "distance": f"{avg_dist:.1f} A" if avg_dist > 0 else "",
-                "detail": (f"{len(dists)} contacts, ~{avg_dist:.1f} A"
-                           if avg_dist > 0 else f"{len(dists)} contacts"),
-            })
-
-    # --- Halogen bonds ---
-    halogen = interactions.get("halogen_bonds", {}).get("details", [])
-    for hx in halogen:
-        residue = hx["residue"]
-        angle = (hash(residue + "hx") % 360) * math.pi / 180.0
-        nx, ny = 0.5 + 0.36 * math.cos(angle), 0.5 + 0.36 * math.sin(angle)
-        ax, ay = to_canvas(nx, ny)
-        dist = math.hypot(ax - lig_center_x, ay - lig_center_y)
-        label_dist = max(dist * 1.38, LABEL_RADIUS_MIN)
-        label_dist = min(label_dist, LABEL_RADIUS_MAX)
-        lx = lig_center_x + label_dist * math.cos(angle)
-        ly = lig_center_y + label_dist * math.sin(angle)
-        labels.append({
-            "residue": residue,
-            "interaction": "Halogen bond",
-            "interaction_kind": "halogen",
-            "anchor_x": ax, "anchor_y": ay,
-            "label_x": lx, "label_y": ly,
-            "distance": f"{hx['distance']:.1f} A",
-            "detail": f"{hx['distance']:.1f} A, {hx['angle']:.0f}\u00b0",
-        })
-
-    # --- Deduplicate: one label per residue (prefer more specific interactions) ---
-    priority = {"hbond": 0, "saltbridge": 1, "pistacking": 2,
-                "pication": 3, "halogen": 4, "hydrophobic": 5}
-    seen = {}
-    for lbl in labels:
-        r = lbl["residue"]
-        if r not in seen or priority.get(lbl["interaction_kind"], 9) < \
-           priority.get(seen[r]["interaction_kind"], 9):
-            seen[r] = lbl
-
-    result = list(seen.values())
-    print(f"  Placed {len(result)} residue labels")
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Step 4: Render the composite diagram
-# ---------------------------------------------------------------------------
-
-def draw_interaction_diagram(ligand_img, ligand_mol, residue_labels,
-                              protein_name, ligand_name, best_affinity,
-                              output_png, output_svg, output_emf):
-    """Composite: ligand in center, residues around, interaction lines."""
-
-    canvas = Image.new("RGBA", (CANVAS_W, CANVAS_H), COLORS["bg"] + (255,))
-    draw = ImageDraw.Draw(canvas)
-
-    # Paste ligand
-    lig_w, lig_h = ligand_img.size
-    lig_x = LIGAND_CENTER[0] - lig_w // 2
-    lig_y = LIGAND_CENTER[1] - lig_h // 2
-    canvas.paste(ligand_img, (lig_x, lig_y), ligand_img)
-
-    font_res = _get_font(RESIDUE_FONT_SIZE, bold=True)
-    font_res_sm = _get_font(RESIDUE_FONT_SIZE - 4)
-    font_legend = _get_font(LEGEND_FONT_SIZE)
-    font_title = _get_font(TITLE_FONT_SIZE, bold=True)
-    font_sub = _get_font(SUBTITLE_FONT_SIZE)
-    font_detail = _get_font(RESIDUE_FONT_SIZE - 8)
-
-    # Draw interaction lines + residue labels
-    for lbl in residue_labels:
-        kind = lbl["interaction_kind"]
-        color = COLORS.get(kind, (100, 100, 100))
-        ax, ay = lbl["anchor_x"], lbl["anchor_y"]
-        lx, ly = lbl["label_x"], lbl["label_y"]
-
-        if kind == "hbond":
-            _draw_dashed_line(draw, (ax, ay), (lx, ly), color,
-                              dash_len=10, gap_len=6, width=3)
-        elif kind == "saltbridge":
-            _draw_dashed_line(draw, (ax, ay), (lx, ly), color,
-                              dash_len=14, gap_len=6, width=3)
-        elif kind in ("pistacking", "pication", "halogen"):
-            _draw_dashed_line(draw, (ax, ay), (lx, ly), color,
-                              dash_len=8, gap_len=4, width=2)
-        elif kind == "hydrophobic":
-            _draw_hydrophobic_arc(draw, (ax, ay), (lx, ly), color)
-
-        _draw_residue_label(draw, lx, ly, lbl, color, font_res, font_res_sm)
-
-    # Legend
-    legend_y = CANVAS_H - 180
-    legend_items = [
-        ("H-bond",      COLORS["hbond"],       "dashed"),
-        ("Salt bridge", COLORS["saltbridge"],  "dashed"),
-        ("Hydrophobic", COLORS["hydrophobic"], "arc"),
-        ("Pi-stacking", COLORS["pistacking"],  "dashed"),
-        ("Pi-cation",   COLORS["pication"],    "dashed"),
-    ]
-    if any(l["interaction_kind"] == "halogen" for l in residue_labels):
-        legend_items.append(("Halogen", COLORS["halogen"], "dashed"))
-
-    legend_x_start = CANVAS_W // 2 - 520
-    legend_x = legend_x_start
-    for name, clr, style in legend_items:
-        x0, y0 = legend_x, legend_y
-        if style == "dashed":
-            _draw_dashed_line(draw, (x0, y0 + 8), (x0 + 50, y0 + 8),
-                              clr, dash_len=8, gap_len=4, width=3)
-        elif style == "arc":
-            _draw_hydrophobic_arc_small(draw, x0 + 25, y0 + 8, clr)
-        draw.text((x0 + 58, y0 - 4), name, fill=COLORS["legend_text"],
-                  font=font_legend)
-        legend_x += 200
-
-    # Title
-    title = f"{protein_name}  -  {ligand_name}"
-    draw.text((CANVAS_W // 2, 35), title, fill=(20, 20, 20),
-              font=font_title, anchor="mt")
-
-    # Subtitle
-    aff_text = f"Best affinity: {best_affinity:.2f} kcal/mol" if best_affinity else ""
-    subtitle = f"Protein-Ligand Interaction Diagram  |  {aff_text}"
-    draw.text((CANVAS_W // 2, 80), subtitle, fill=(100, 100, 100),
-              font=font_sub, anchor="mt")
-
-    # Save PNG
-    canvas = canvas.convert("RGB")
-    canvas.save(output_png, "PNG", dpi=(DPI, DPI))
-    print(f"  Saved {output_png}")
-
-    # Generate SVG
-    _generate_svg(ligand_img, ligand_mol, residue_labels,
-                  protein_name, ligand_name, best_affinity,
-                  output_svg)
-    print(f"  Saved {output_svg}")
-
-    # Generate EMF
-    _generate_emf(output_png, output_emf, CANVAS_W, CANVAS_H)
-    print(f"  Saved {output_emf}")
-
-    return True
-
-
-# ---------------------------------------------------------------------------
-# Drawing helpers
-# ---------------------------------------------------------------------------
-
-def _draw_dashed_line(draw, p1, p2, color, dash_len=10, gap_len=6, width=2):
-    """Draw a dashed line from p1 to p2."""
-    x1, y1 = p1
-    x2, y2 = p2
-    total = math.hypot(x2 - x1, y2 - y1)
-    if total < 1:
-        return
-    dx = (x2 - x1) / total
-    dy = (y2 - y1) / total
-    pos = 0.0
-    on = True
-    while pos < total:
-        seg_len = dash_len if on else gap_len
-        seg_len = min(seg_len, total - pos)
-        if on:
-            sx, sy = x1 + pos * dx, y1 + pos * dy
-            ex, ey = x1 + (pos + seg_len) * dx, y1 + (pos + seg_len) * dy
-            draw.line([(sx, sy), (ex, ey)], fill=color, width=width)
-        pos += seg_len
-        on = not on
-
-
-def _draw_hydrophobic_arc(draw, anchor, label_pos, color):
-    """Draw a hydrophobic 'eyelash' indicator: arc + radiating spokes."""
-    ax, ay = anchor
-    lx, ly = label_pos
-    cx = (ax + lx) / 2
-    cy = (ay + ly) / 2
-    angle = math.atan2(ay - ly, ax - lx)
-    radius = 18
-
-    steps = 16
-    arc_start = angle - math.pi * 0.4
-    arc_end = angle + math.pi * 0.4
-    pts = []
-    for i in range(steps + 1):
-        a = arc_start + (arc_end - arc_start) * i / steps
-        pts.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
-    for i in range(len(pts) - 1):
-        draw.line([pts[i], pts[i + 1]], fill=color, width=2)
-
-    for i in range(3):
-        spoke_a = angle - 0.35 + i * 0.35
-        sx = cx + (radius * 0.5) * math.cos(spoke_a)
-        sy = cy + (radius * 0.5) * math.sin(spoke_a)
-        ex = cx + (radius * 1.6) * math.cos(spoke_a)
-        ey = cy + (radius * 1.6) * math.sin(spoke_a)
-        draw.line([(sx, sy), (ex, ey)], fill=color, width=1)
-
-
-def _draw_hydrophobic_arc_small(draw, cx, cy, color):
-    """Small hydrophobic indicator for legend."""
-    radius = 10
-    steps = 12
-    angle_up = -math.pi / 2
-    arc_start = angle_up - math.pi * 0.4
-    arc_end = angle_up + math.pi * 0.4
-    pts = []
-    for i in range(steps + 1):
-        a = arc_start + (arc_end - arc_start) * i / steps
-        pts.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
-    for i in range(len(pts) - 1):
-        draw.line([pts[i], pts[i + 1]], fill=color, width=2)
-    for i in range(3):
-        sa = angle_up - 0.35 + i * 0.35
-        sx = cx + 5 * math.cos(sa)
-        sy = cy + 5 * math.sin(sa)
-        ex = cx + 16 * math.cos(sa)
-        ey = cy + 16 * math.sin(sa)
-        draw.line([(sx, sy), (ex, ey)], fill=color, width=1)
-
-
-def _draw_residue_label(draw, lx, ly, lbl, color, font, font_sm):
-    """Draw a residue label box with interaction type indicator."""
-    residue = lbl["residue"]
-    detail = lbl.get("detail", "")
-
-    bbox = draw.textbbox((0, 0), residue, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    pad_x, pad_y = 14, 8
-
-    rx1 = lx - tw // 2 - pad_x
-    ry1 = ly - th // 2 - pad_y
-    rx2 = lx + tw // 2 + pad_x
-    ry2 = ly + th // 2 + pad_y
-
-    draw.rounded_rectangle(
-        [rx1, ry1, rx2, ry2], radius=8,
-        fill=COLORS["residue_bg"],
-        outline=color, width=2)
-
-    draw.text((lx, ly), residue, fill=COLORS["residue_text"],
-              font=font, anchor="mm")
-
-    if detail:
-        draw.text((lx, ry2 + 4), detail, fill=COLORS["legend_text"],
-                  font=font_sm, anchor="mt")
-
-
-# ---------------------------------------------------------------------------
-# Step 5: SVG generation
-# ---------------------------------------------------------------------------
-
-def _generate_svg(ligand_img, ligand_mol, residue_labels,
-                  protein_name, ligand_name, best_affinity,
-                  output_path):
-    """Generate SVG with RDKit ligand + manual annotations."""
-    mol = Chem.Mol(ligand_mol)
-    AllChem.Compute2DCoords(mol)
-
-    lig_size = LIGAND_BOX_W
-    drawer = rdMolDraw2D.MolDraw2DSVG(lig_size, lig_size)
-    opts = drawer.drawOptions()
-    opts.clearBackground = True
-    opts.bondLineWidth = 3
-    opts.baseFontSize = 0.8
-    drawer.DrawMolecule(mol)
-    drawer.FinishDrawing()
-    lig_svg = drawer.GetDrawingText()
-
-    inner_match = re.search(r"<svg[^>]*>(.*)</svg>", lig_svg, re.DOTALL)
-    lig_inner = inner_match.group(1) if inner_match else lig_svg
-
-    color_css = {
-        "hbond": "#228B22", "saltbridge": "#FF8C00",
-        "pistacking": "#4169E1", "pication": "#9370DB",
-        "halogen": "#00CED1", "hydrophobic": "#DC143C",
-    }
-
-    lig_left = LIGAND_CENTER[0] - lig_size // 2
-    lig_top = LIGAND_CENTER[1] - lig_size // 2
-
-    anno_parts = []
-    for lbl in residue_labels:
-        kind = lbl["interaction_kind"]
-        clr = color_css.get(kind, "#666666")
-        ax, ay = lbl["anchor_x"], lbl["anchor_y"]
-        lx, ly = lbl["label_x"], lbl["label_y"]
-        residue = lbl["residue"]
-        detail = lbl.get("detail", "")
-
-        if kind == "hbond":
-            dash = 'stroke-dasharray="8,5"'
-        elif kind == "saltbridge":
-            dash = 'stroke-dasharray="12,6"'
-        elif kind in ("pistacking", "pication", "halogen"):
-            dash = 'stroke-dasharray="6,4"'
+    ligand.set("x", str(lig_x))
+    ligand.set("y", str(lig_y))
+    svg.insert(5, ligand)
+    kinds = list(dict.fromkeys(row["interaction_type"] for row in master["interactions"]))
+    for i, kind in enumerate(kinds):
+        x, y = 34 + (i % 4) * 254, height - 58 + (i // 4) * 20
+        if circles:
+            _svg(svg, "circle", cx=x+10, cy=y-4, r=7, fill=CIRCLES[kind][1], stroke=colors[kind])
+        elif schematic and kind == "hydrophobic":
+            _spoked_arc(svg, (x + 3, y - 4), (x + 24, y - 4), colors[kind])
         else:
-            dash = ""
-
-        anno_parts.append(
-            f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{lx:.1f}" y2="{ly:.1f}" '
-            f'stroke="{clr}" stroke-width="2.5" {dash}/>')
-
-        if kind == "hydrophobic":
-            cx = (ax + lx) / 2
-            cy = (ay + ly) / 2
-            angle = math.atan2(ay - ly, ax - lx)
-            r = 18
-            a_start = angle - math.pi * 0.4
-            a_end = angle + math.pi * 0.4
-            sx = cx + r * math.cos(a_start)
-            sy = cy + r * math.sin(a_start)
-            ex = cx + r * math.cos(a_end)
-            ey = cy + r * math.sin(a_end)
-            large = 1 if (a_end - a_start) > math.pi else 0
-            anno_parts.append(
-                f'<path d="M {sx:.1f},{sy:.1f} A {r:.1f},{r:.1f} 0 {large},1 '
-                f'{ex:.1f},{ey:.1f}" stroke="{clr}" stroke-width="2" fill="none"/>')
-            for i in range(3):
-                sa = angle - 0.35 + i * 0.35
-                sx2 = cx + r * 0.5 * math.cos(sa)
-                sy2 = cy + r * 0.5 * math.sin(sa)
-                ex2 = cx + r * 1.6 * math.cos(sa)
-                ey2 = cy + r * 1.6 * math.sin(sa)
-                anno_parts.append(
-                    f'<line x1="{sx2:.1f}" y1="{sy2:.1f}" x2="{ex2:.1f}" '
-                    f'y2="{ey2:.1f}" stroke="{clr}" stroke-width="1"/>')
-
-        tw = len(residue) * (RESIDUE_FONT_SIZE * 0.65)
-        th = RESIDUE_FONT_SIZE * 1.4
-        pad_x, pad_y = 12, 6
-        rx1 = lx - tw / 2 - pad_x
-        ry1 = ly - th / 2 - pad_y
-        rx2 = lx + tw / 2 + pad_x
-        ry2 = ly + th / 2 + pad_y
-
-        anno_parts.append(
-            f'<rect x="{rx1:.1f}" y="{ry1:.1f}" width="{rx2 - rx1:.1f}" '
-            f'height="{ry2 - ry1:.1f}" rx="8" ry="8" '
-            f'fill="#f8f8f8" stroke="{clr}" stroke-width="1.5"/>')
-        anno_parts.append(
-            f'<text x="{lx:.1f}" y="{ly + th * 0.15:.1f}" '
-            f'text-anchor="middle" font-family="Arial,sans-serif" '
-            f'font-size="{RESIDUE_FONT_SIZE}" font-weight="bold" '
-            f'fill="#1e1e1e">{residue}</text>')
-
-        if detail:
-            anno_parts.append(
-                f'<text x="{lx:.1f}" y="{ry2 + RESIDUE_FONT_SIZE - 4:.1f}" '
-                f'text-anchor="middle" font-family="Arial,sans-serif" '
-                f'font-size="{RESIDUE_FONT_SIZE - 8}" fill="#646464">{detail}</text>')
-
-    # Legend
-    leg_x = CANVAS_W // 2 - 500
-    leg_y = CANVAS_H - 160
-    items = [
-        ("H-bond", "#228B22"), ("Salt bridge", "#FF8C00"),
-        ("Hydrophobic", "#DC143C"), ("Pi-stacking", "#4169E1"),
-        ("Pi-cation", "#9370DB"),
-    ]
-    for i, (name, clr) in enumerate(items):
-        lx2 = leg_x + i * 195
-        anno_parts.append(
-            f'<line x1="{lx2}" y1="{leg_y + 6}" x2="{lx2 + 45}" y2="{leg_y + 6}" '
-            f'stroke="{clr}" stroke-width="3" stroke-dasharray="7,4"/>')
-        anno_parts.append(
-            f'<text x="{lx2 + 52}" y="{leg_y + 12}" '
-            f'font-family="Arial,sans-serif" font-size="{LEGEND_FONT_SIZE}" '
-            f'fill="#646464">{name}</text>')
-
-    # Title
-    aff_str = f"Best affinity: {best_affinity:.2f} kcal/mol" if best_affinity else ""
-    anno_parts.append(
-        f'<text x="{CANVAS_W // 2}" y="38" text-anchor="middle" '
-        f'font-family="Arial,sans-serif" font-size="{TITLE_FONT_SIZE}" '
-        f'font-weight="bold" fill="#141414">{protein_name} - {ligand_name}</text>')
-    if aff_str:
-        anno_parts.append(
-            f'<text x="{CANVAS_W // 2}" y="78" text-anchor="middle" '
-            f'font-family="Arial,sans-serif" font-size="{SUBTITLE_FONT_SIZE}" '
-            f'fill="#888888">Protein-Ligand Interaction Diagram  |  {aff_str}</text>')
-
-    full_svg = f"""<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg"
-     width="{CANVAS_W}" height="{CANVAS_H}"
-     viewBox="0 0 {CANVAS_W} {CANVAS_H}">
-<rect width="100%" height="100%" fill="white"/>
-<g transform="translate({lig_left},{lig_top})">
-{lig_inner}
-</g>
-<g id="interactions">
-{chr(10).join(f"  {p}" for p in anno_parts)}
-</g>
-</svg>"""
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(full_svg)
+            _line(svg, (x, y - 4), (x + 24, y - 4), colors[kind])
+        _svg(svg, "text", DISPLAY[kind], x=x + 31, y=y, font_size=13, font_family=font, fill="#354258")
+    hidden = sum(row["status"] == "hidden" for row in records.values())
+    _svg(svg, "text", f"PLIP defines all contacts.   {hidden} record(s) omitted from drawing; see the view audit.",
+         x=34, y=height - 15, font_size=11, font_family=font, fill="#475569")
+    report_labels = expected_labels + [DISPLAY[k] for k in kinds]
+    return svg, list(records.values()), report_labels, serial_offset
 
 
-# ---------------------------------------------------------------------------
-# Step 6: EMF generation (Windows Enhanced Metafile)
-# ---------------------------------------------------------------------------
-
-def _generate_emf(png_path, emf_path, width_px, height_px):
-    """Create an EMF file embedding the high-res PNG diagram.
-
-    Uses raw EMF binary format with EMR_STRETCHDIBITS to embed a
-    device-independent bitmap. Compatible with Microsoft Office.
-    Reference: [MS-EMF] Enhanced Metafile Format Specification.
-    """
-    png_img = Image.open(png_path).convert("RGBA")
-    rgb_img = Image.new("RGB", png_img.size, (255, 255, 255))
-    rgb_img.paste(png_img, mask=png_img.split()[3])
-    w, h = rgb_img.size
-
-    # Build bottom-up DIB data (BGR, DWORD-aligned rows)
-    row_size = ((w * 24 + 31) // 32) * 4
-    pixel_data = bytearray()
-    for y in range(h - 1, -1, -1):
-        row = bytearray(row_size)
-        for x in range(w):
-            r, g, b = rgb_img.getpixel((x, y))
-            row[x * 3] = b
-            row[x * 3 + 1] = g
-            row[x * 3 + 2] = r
-        pixel_data.extend(row)
-
-    # BITMAPINFOHEADER (40 bytes)
-    bih = struct.pack("<IiiHHiiiiII",
-                       40, w, h, 1, 24, 0, len(pixel_data),
-                       2835, 2835, 0, 0)
-
-    dib_data = bih + bytes(pixel_data)
-
-    # EMR_STRETCHDIBITS fixed part (84 bytes after record header)
-    fixed_part = struct.pack("<iiii", 0, 0, w, h)          # rclBounds
-    fixed_part += struct.pack("<iiii", 0, 0, w - 1, h - 1)
-    fixed_part += struct.pack("<iiii", 0, 0, w, h)          # xDest,yDest,cxDest,cyDest
-    fixed_part += struct.pack("<iiii", 0, 0, w, h)          # xSrc,ySrc,cxSrc,cySrc
-    fixed_part += struct.pack("<IIII", 0x00CC0020, 0, 0, 0) # dwRop=SRCCOPY, etc.
-
-    record_type = 81  # EMR_STRETCHDIBITS
-    record_size = 8 + len(fixed_part) + len(dib_data)
-    sdb_record = struct.pack("<II", record_type, record_size)
-    sdb_record += fixed_part + dib_data
-
-    # EMR_EOF record
-    eof_record = struct.pack("<IIiiII", 14, 20, 0, 0, 0, 0)
-
-    # EMF Header
-    himetric_scale = 2540.0 / 72.0
-    frame_right = max(1, int(w * himetric_scale))
-    frame_bottom = max(1, int(h * himetric_scale))
-
-    header_record = struct.pack("<II", 1, 108)  # EMR_HEADER, size=108
-    header_record += struct.pack("<iiii", 0, 0, w - 1, h - 1)  # bounds (inclusive)
-    header_record += struct.pack("<iiii", 0, 0, frame_right, frame_bottom)  # frame
-    header_record += b" EMF"                                         # signature
-    header_record += struct.pack("<I", 0x00010000)                   # version
-    total_size = 108 + record_size + 20
-    header_record += struct.pack("<I", total_size)                   # total bytes
-    header_record += struct.pack("<I", 3)                            # 3 records
-    header_record += struct.pack("<H", 1)                            # handles
-    header_record += struct.pack("<H", 0)                            # reserved
-    header_record += struct.pack("<II", 0, 0)                        # description
-    header_record += struct.pack("<I", 0)                            # nPalEntries
-    header_record += struct.pack("<ii", w, h)                        # szlDevice (pixels)
-    mm_w = int(w * 25.4 / 72.0)
-    mm_h = int(h * 25.4 / 72.0)
-    header_record += struct.pack("<ii", mm_w, mm_h)                  # szlMillimeters
-    header_record += struct.pack("<II", 0, 0)                        # cbPixelFormat, offPixelFormat
-    header_record += struct.pack("<I", 0)                            # bOpenGL
-    um_w = int(w * 25400.0 / 72.0)
-    um_h = int(h * 25400.0 / 72.0)
-    header_record += struct.pack("<ii", um_w, um_h)                  # szlMicrometers
-    assert len(header_record) == 108, \
-        f"Header is {len(header_record)} bytes, expected 108"
-
-    with open(emf_path, "wb") as f:
-        f.write(header_record)
-        f.write(sdb_record)
-        f.write(eof_record)
-
-    emf_size = os.path.getsize(emf_path)
-    print(f"  EMF file: {emf_size:,} bytes ({w}x{h})")
+def browser_path(configured=None):
+    if configured:
+        path = Path(configured).expanduser()
+        return str(path) if path.is_file() else None
+    candidates = ["chrome", "google-chrome", "chromium", "chromium-browser", "msedge",
+                  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+                  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"]
+    return next((p for candidate in candidates if (p := shutil.which(candidate))), None)
 
 
-# ---------------------------------------------------------------------------
-# Residue name generation
-# ---------------------------------------------------------------------------
-
-def generate_resname(ligand_name):
-    """Generate a 3-letter PDB residue name from the ligand name.
-
-    Avoids collision with standard amino acid 3-letter codes.
-
-    Examples: Aspirin->ASR, Belumosudil->BEL, Ibu->IBU, ADP->ADP
-    """
-    _FORBIDDEN = {
-        "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS",
-        "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP",
-        "TYR", "VAL", "HOH", "WAT", "DOD", "ACE", "NME", "UNK", "PCA",
-        "HYP", "CSD", "CSO", "CSW", "CSS", "CME", "MLY", "MLZ", "MSE",
-        "SEP", "TPO", "PTR", "NLE", "NVA", "ABA", "AIB", "ORN", "CIT",
-        "SAR", "BMT",
-    }
-    clean = re.sub(r"[^a-zA-Z]", "", ligand_name).upper()
-    if len(clean) == 0:
-        return "LIG"
-    for start in range(len(clean) - 2):
-        candidate = clean[start:start + 3]
-        if candidate not in _FORBIDDEN:
-            return candidate
-    for skip in range(2, len(clean)):
-        indices = list(range(0, min(len(clean), skip * 3), skip))[:3]
-        if len(indices) == 3:
-            candidate = "".join(clean[i] for i in indices)
-            if candidate not in _FORBIDDEN:
-                return candidate
-    if len(clean) >= 2:
-        candidate = clean[:2] + "1"
-        if candidate not in _FORBIDDEN:
-            return candidate
-    return "LIG"
+def _render_browser(browser, page, target, width, height, scratch):
+    flags = [browser, "--headless", "--disable-gpu", "--disable-background-networking",
+             "--no-first-run", "--no-default-browser-check", "--hide-scrollbars",
+             f"--user-data-dir={scratch / ('profile_' + target.suffix[1:])}"]
+    if target.suffix == ".pdf":
+        flags += ["--no-pdf-header-footer", f"--print-to-pdf={target}"]
+    else:
+        flags += [f"--window-size={width},{height}", "--force-device-scale-factor=2", f"--screenshot={target}"]
+    result = subprocess.run(flags + [page.as_uri()], capture_output=True, timeout=90, check=False)
+    if result.returncode or not target.is_file() or not target.stat().st_size:
+        error = result.stderr.decode("utf-8", errors="replace")[-1500:]
+        raise RuntimeError(f"Chromium {target.suffix} export failed (exit {result.returncode}): {error}")
 
 
-# ---------------------------------------------------------------------------
-# main
-# ---------------------------------------------------------------------------
+def _verify_pdf(path, width, height, labels):
+    from pypdf import PdfReader
+
+    pdf = PdfReader(path)
+    if len(pdf.pages) != 1:
+        raise ValueError("Expected exactly one PDF figure page")
+    page = pdf.pages[0]
+    if abs(float(page.mediabox.width) - width * .75) > 2 or abs(float(page.mediabox.height) - height * .75) > 2:
+        raise ValueError("PDF page does not match the SVG canvas")
+    text = " ".join(page.extract_text().split())
+    missing = sorted({label for label in labels if label not in text})
+    if page.images or missing:
+        raise ValueError(f"PDF contains raster images or lost vector text: {missing}")
+
+
+def verify_svg_records(path, records):
+    root = ET.parse(path)
+    expected = {}
+    for row in records:
+        if row["status"] == "displayed":
+            expected[row["interaction_id"]] = ([row["interaction_id"]], row["interaction_type"])
+    for row in records:
+        if row["status"] == "summarized":
+            expected[row["representative_id"]][0].append(row["interaction_id"])
+    rendered = {}
+    for node in root.iter():
+        if "data-interaction-ids" in node.attrib:
+            key = node.attrib["id"]
+            if key in rendered:
+                raise ValueError(f"Duplicate SVG measurement group: {key}")
+            rendered[key] = (sorted(node.attrib["data-interaction-ids"].split()),
+                             node.attrib["data-interaction-type"])
+    if rendered != {key: (sorted(ids), kind) for key, (ids, kind) in expected.items()}:
+        raise ValueError("SVG contact IDs or types do not match the display ledger")
+    if list(root.iter(f"{{{SVG}}}image")):
+        raise ValueError("SVG must use vector artwork")
+
+
+def render_2d(master_path, complex_path, pose_path, sdf_path, output, browser=None, *,
+              style=DEFAULT_STYLE, allow_existing_directory=False):
+    """Build all formats in a fresh directory and retain per-format outcomes."""
+    if style not in STYLES:
+        raise ValueError(f"Unknown 2D interaction style: {style}")
+    output.mkdir(parents=True, exist_ok=allow_existing_directory)
+    planned = [output / f"interaction_2D.{fmt}" for fmt in FORMATS] + [output / "display_2d.json"]
+    if any(path.exists() for path in planned):
+        raise FileExistsError(f"2D output already exists in {output}")
+    report = {"formats": {}, "records": [], "identity": None, "success": False, "style": style}
+    try:
+        master, identity = read_source(master_path, complex_path)
+        report["identity"] = identity
+        report["pose_pdb_sha256"] = digest(pose_path)
+        report["ligand_sdf_sha256"] = digest(sdf_path)
+        if master.get("pose_pdb_sha256") not in (None, report["pose_pdb_sha256"]):
+            raise ValueError("Best pose was changed after the PLIP master was written")
+        molecule, mapping, atoms = build_atom_map(complex_path, pose_path, master["ligand_site"], sdf_path)
+        svg, report["records"], labels, corrected_offset = layout_svg(master, molecule, mapping, atoms, style)
+        report["coordinate_verified_serial_offset"] = corrected_offset
+        width, height = int(svg.get("width")), int(svg.get("height"))
+        target = output / "interaction_2D.svg"
+        svg_text = ET.tostring(svg, encoding="unicode")
+        target.write_text(svg_text, encoding="utf-8")
+        verify_svg_records(target, report["records"])
+        report["formats"]["svg"] = {"status": "SUCCESS", "sha256": digest(target)}
+        with tempfile.TemporaryDirectory(prefix="easy-md-2d-") as directory:
+            scratch = Path(directory).resolve()
+            page = scratch / "figure.html"
+            page.write_text(f"<!doctype html><meta charset='utf-8'><style>@page{{size:{width}px {height}px;margin:0}}"
+                            "body{margin:0}svg{display:block}</style>" + svg_text, encoding="utf-8")
+            executable = browser_path(browser)
+            for fmt in ("pdf", "png"):
+                try:
+                    if not executable:
+                        raise FileNotFoundError("Install Chromium or set paths.svg_browser")
+                    work = scratch / f"figure.{fmt}"
+                    _render_browser(executable, page, work, width, height, scratch)
+                    if fmt == "pdf":
+                        _verify_pdf(work, width, height, labels)
+                    else:
+                        from PIL import Image
+
+                        with Image.open(work) as img:
+                            if img.format != "PNG" or img.width < width * 2 or img.height < height * 2:
+                                raise ValueError("PNG preview is invalid or smaller than 2x the SVG canvas")
+                            img.verify()
+                    final = output / f"interaction_2D.{fmt}"
+                    shutil.copyfile(work, final)
+                    report["formats"][fmt] = {"status": "SUCCESS", "sha256": digest(final)}
+                except Exception as error:
+                    report["formats"][fmt] = {"status": "FAILED", "error": str(error)}
+    except Exception as error:
+        for fmt in FORMATS:
+            report["formats"].setdefault(fmt, {"status": "FAILED", "error": str(error)})
+    report["coverage"] = {status: sum(row["status"] == status for row in report["records"])
+                          for status in ("displayed", "summarized", "hidden")}
+    report["coverage"]["complete"] = report["coverage"]["hidden"] == 0
+    report["success"] = report["coverage"]["complete"] and all(
+        report["formats"].get(fmt, {}).get("status") == "SUCCESS" for fmt in FORMATS)
+    atomic_write_json(output / "display_2d.json", report)
+    return report
+
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="2D Protein-Ligand Interaction Diagram (from PLIP data)")
-    parser.add_argument("--json", required=True,
-                        help="Path to interaction_summary.json from PLIP")
-    parser.add_argument("--sdf", required=True,
-                        help="Path to ligand SDF file")
-    parser.add_argument("--complex", required=True,
-                        help="Path to complex_for_plip.pdb (for atom mapping)")
-    parser.add_argument("--output-dir", default="interaction_analysis",
-                        help="Output directory")
-    parser.add_argument("--protein-name", default="Protein",
-                        help="Protein name for display")
-    parser.add_argument("--ligand-name", default="Ligand",
-                        help="Ligand name for display")
-    parser.add_argument("--ligand-resname", default=None,
-                        help="PDB residue name in complex (auto-generated if omitted)")
-    parser.add_argument("--ligand-chain", default="L",
-                        help="PDB chain for ligand in complex")
-    parser.add_argument("--best-affinity", type=float, default=0.0,
-                        help="Best docking affinity (kcal/mol)")
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("master", "complex", "pose", "sdf", "output-dir"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--browser")
+    parser.add_argument("--style", choices=STYLES, default=DEFAULT_STYLE)
     args = parser.parse_args()
-
-    resname = args.ligand_resname or generate_resname(args.ligand_name)
-
-    print("=" * 60)
-    print("2D INTERACTION DIAGRAM")
-    print(f"  Protein:   {args.protein_name}")
-    print(f"  Ligand:    {args.ligand_name}  (resname: {resname})")
-    print(f"  Affinity:  {args.best_affinity:.3f} kcal/mol")
-    print("=" * 60)
-
-    # Load PLIP data
-    if not os.path.exists(args.json):
-        print(f"ERROR: interaction_summary.json not found: {args.json}")
-        sys.exit(1)
-    with open(args.json, "r") as f:
-        plip_data = json.load(f)
-    interactions = plip_data.get("interactions", {})
-
-    # Load ligand
-    if not os.path.exists(args.sdf):
-        print(f"ERROR: ligand SDF not found: {args.sdf}")
-        sys.exit(1)
-    # RDKit's filename-based suppliers can fail on non-ASCII Windows paths.
-    # Let Python open the Unicode path and pass a binary stream to RDKit.
-    with open(args.sdf, "rb") as sdf_handle:
-        supplier = Chem.ForwardSDMolSupplier(sdf_handle, removeHs=False)
-        mol = next((candidate for candidate in supplier if candidate is not None), None)
-    if mol is None:
-        print("ERROR: Cannot parse ligand SDF")
-        sys.exit(1)
-    print(f"  Ligand: {mol.GetNumAtoms()} heavy atoms")
-
-    # Build atom index mapping
-    atom_map, lig_count = build_atom_map(args.complex, resname, args.ligand_chain)
-    if lig_count == 0:
-        print("WARNING: No ligand atoms found in complex PDB")
-
-    # Draw ligand
-    print("\n[1/4] Drawing ligand structure...")
-    lig_img, lig_mol = draw_ligand_image(mol)
-
-    # Compute label positions
-    print("\n[2/4] Computing residue label positions...")
-    residues = place_residue_labels(
-        interactions, atom_map, lig_mol,
-        LIGAND_BOX_W, LIGAND_BOX_H,
-        LIGAND_CENTER[0], LIGAND_CENTER[1])
-
-    # Render final diagram
-    print("\n[3/4] Rendering 2D diagram...")
-    os.makedirs(args.output_dir, exist_ok=True)
-    out_png = os.path.join(args.output_dir, "interaction_2D.png")
-    out_svg = os.path.join(args.output_dir, "interaction_2D.svg")
-    out_emf = os.path.join(args.output_dir, "interaction_2D.emf")
-
-    draw_interaction_diagram(
-        lig_img, lig_mol, residues,
-        args.protein_name, args.ligand_name,
-        args.best_affinity,
-        out_png, out_svg, out_emf)
-
-    # Summary
-    print(f"\n[4/4] Done! Output files:")
-    for p in [out_png, out_svg, out_emf]:
-        if os.path.exists(p):
-            sz = os.path.getsize(p)
-            print(f"  {os.path.basename(p):30s} {sz:>10,} bytes")
-        else:
-            print(f"  {os.path.basename(p):30s} MISSING")
-
-    kinds = {}
-    for r in residues:
-        k = r["interaction_kind"]
-        kinds[k] = kinds.get(k, 0) + 1
-    print(f"\n  Residue labels: {len(residues)}")
-    for k, v in sorted(kinds.items()):
-        print(f"    {k}: {v}")
-
-    print("=" * 60)
+    report = render_2d(args.master, args.complex, args.pose, args.sdf, args.output_dir, args.browser, style=args.style)
+    print(json.dumps({"success": report["success"], "formats": report["formats"]}, indent=2))
+    return 0 if report["success"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

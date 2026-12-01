@@ -54,3 +54,9 @@ project-local `ppi_results/`. Use named partner/date directories for final
 outputs, `easy_PPI/benchmarks` for benchmarks and `easy_PPI/_archive` for trials;
 these are organization conventions, selected via explicit output arguments.
 See [result storage](references/result-storage.md).
+
+## Vina visualization defaults
+
+Use the purple/green PSE and white-background circular-residue 2D template.
+New PSEs open opaque with black, outline-free labels. Reopen and validate
+their saved PLIP geometry and native label, font-size and transparency controls.

@@ -33,6 +33,8 @@ from ligand.ligand_search import download_ligand_sdf, search_ligand  # noqa: E40
 from protein.normalize import normalize_protein  # noqa: E402
 from protein.pdb_search import download_pdb, enrich_entry, search_structures  # noqa: E402
 from pdb_selection import rank_pdb_entries  # noqa: E402
+from interaction_2d import render_2d, DEFAULT_STYLE
+from visualization.provenance import compare_views, read_source
 from visualization.plip_pymol_native import render_native  # noqa: E402
 from visualization.pymol_generator import generate_pml, run_pymol  # noqa: E402
 from visualization.visualization_validate import validate as validate_visualization  # noqa: E402
@@ -369,7 +371,8 @@ def render_interactions(paths: dict[str, Path], analysis_result: dict, config: d
     report_path = paths["visualization"] / "visualization_metadata.json"
     visual_metadata: dict[str, Any] = {"interaction_count": analysis_result["interaction_count"]}
     try:
-        generate_pml(master_path, complex_pdb, pml, pse)
+        palette = config.get("visualization", {}).get("palette", "purple-green")
+        generate_pml(master_path, complex_pdb, pml, pse, palette=palette)
         pymol_exe = configured_path(config, "pymol")
         pymol_python = configured_path(config, "pymol_python")
         if not pymol_python and pymol_exe:
@@ -387,7 +390,7 @@ def render_interactions(paths: dict[str, Path], analysis_result: dict, config: d
             import plip
             native = render_native(
                 Path(analysis_result["visualizer_data"]), master_path, pse, pymol_python,
-                Path(plip.__file__).resolve().parent.parent, timeout, complex_pdb=complex_pdb,
+                Path(plip.__file__).resolve().parent.parent, timeout, complex_pdb=complex_pdb, palette=palette,
             )
         except Exception as exc:
             native = {"success": False, "error": str(exc)}
@@ -407,12 +410,30 @@ def render_interactions(paths: dict[str, Path], analysis_result: dict, config: d
         visual_metadata.update(source=source, validation=validation)
         if not validation["success"]:
             raise RuntimeError(f"Visualization validation failed: {validation}")
-        return [str(pse), str(pml)]
+        return [str(pse), str(pml), *render_interaction_2d(paths, master_path, complex_pdb, validation, config)]
     except Exception as exc:
         visual_metadata["error"] = str(exc)
         raise
     finally:
         atomic_write_json(report_path, visual_metadata)
+
+
+def render_interaction_2d(paths, master_path, complex_pdb, three_d, config):
+    output = paths["visualization"]
+    two_d = render_2d(master_path, complex_pdb, paths["structure"] / "best_pose.pdb",
+                      paths["structure"] / "ligand.sdf", output,
+                      configured_path(config, "svg_browser"),
+                      style=config.get("interaction", {}).get("diagram_style", DEFAULT_STYLE),
+                      allow_existing_directory=True)
+    master, identity = read_source(master_path, complex_pdb)
+    comparison = compare_views(master, identity, two_d, three_d)
+    atomic_write_json(output / "display_3d.json", three_d)
+    atomic_write_json(output / "interaction_consistency.json", comparison)
+    if not two_d["success"] or not comparison["success"]:
+        raise RuntimeError("2D export or 2D/3D consistency validation failed. See display_2d.json and interaction_consistency.json")
+    return [str(output / name) for name in
+            ("interaction_2D.svg", "interaction_2D.pdf", "interaction_2D.png",
+             "display_2d.json", "display_3d.json", "interaction_consistency.json")]
 
 
 def execute(args: argparse.Namespace) -> int:

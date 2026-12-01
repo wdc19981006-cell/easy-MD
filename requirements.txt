@@ -6,3 +6,4 @@ OpenMM==8.5.2
 biopython==1.87
 Pillow==12.2.0
 plip==3.0.0
+pypdf==6.19.0
